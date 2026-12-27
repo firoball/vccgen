@@ -3,6 +3,7 @@
 import argparse
 import configparser
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -74,19 +75,33 @@ def build_pyacc(config_path):
     return executable, source / "yyparse.cod"
 
 
-def run_pyacc(grammar, config_path):
+def print_file(name, content):
+    print(f"----- {name} -----")
+    print(content.rstrip("\n"))
+    print(f"----- end of {name} -----")
+
+
+def run_pyacc(grammar, config_path, verbose=False):
     """Returns the Pascal source pyacc writes for the grammar."""
     executable, code_template = build_pyacc(config_path)
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
         shutil.copy(code_template, work)
-        (work / "grammar.y").write_text(yacc_source(grammar), encoding="ascii")
-        output = run([str(executable), "grammar.y", "grammar.pas"], cwd=work)
+        source = yacc_source(grammar)
+        (work / "grammar.y").write_text(source, encoding="ascii")
+        command = [str(executable), "grammar.y", "grammar.pas"]
+        if verbose:
+            print_file("grammar.y", source)
+            print(subprocess.list2cmdline(command) if sys.platform == "win32" else shlex.join(command))
+        output = run(command, cwd=work)
         print(output.strip())
         result = work / "grammar.pas"
         if not result.exists():
             sys.exit("pyacc did not produce a parser")
-        return result.read_text(encoding="latin-1")
+        pascal = result.read_text(encoding="latin-1")
+        if verbose:
+            print_file("grammar.pas", pascal)
+        return pascal
 
 
 def parse_tables(pascal):
@@ -181,13 +196,17 @@ def csharp_string(text):
     return text.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def scanner_block(grammar):
-    """The unoptimized Scanner and FindToken functions, appended to the parser class."""
+def scanner_block(grammar, default_scanner):
+    """Token declarations of the parser class, optionally with the default Scanner and FindToken."""
     bar = "\t\t" + "/" * 64
-    head = [
+    declarations = [
         bar, "\t\t/// Scanner", bar, "",
         "\t\tpublic class AToken", "\t\t{", "\t\t\tpublic int token;", "\t\t\tpublic string val;", "\t\t}", "",
         "\t\tArrayList TokenList = new ArrayList();", "",
+    ]
+    if not default_scanner:
+        return declarations + ["\t}"]
+    head = [
         "\t\tpublic bool Scanner (string Input)", "\t\t{",
         "\t\t        if (Input.Length == 0) return true;",
         "\t\t\tTokenList = new ArrayList();",
@@ -230,10 +249,10 @@ def scanner_block(grammar):
         "\t\t\t                ret.val   = ResultsV[i].ToString();",
         "\t\t\t\t}", "\t\t\t}", "\t\t\treturn ret;", "\t\t}", "", "", "\t}",
     ]
-    return head + matches + tail
+    return declarations + head + matches + tail
 
 
-def fill_template(template, grammar, constants, tables):
+def fill_template(template, grammar, constants, tables, default_scanner):
     lines = template.rstrip("\n").split("\n")
     markers = [i for i, line in enumerate(lines) if line == MARKER]
     if len(markers) != 4:
@@ -243,7 +262,7 @@ def fill_template(template, grammar, constants, tables):
 
     constants_at, actions_at, locals_at, tables_at = markers
     # from the end, so that the earlier positions stay valid
-    lines[-2:-1] = scanner_block(grammar)
+    lines[-2:-1] = scanner_block(grammar, default_scanner)
     lines[tables_at:tables_at + 1] = table_block(constants, tables)
     lines[locals_at:locals_at + 1] = []
     lines[actions_at:actions_at + 1] = action_block(grammar)
@@ -257,13 +276,16 @@ def main():
     parser.add_argument("template", help="parser template (yacc.ctpl)")
     parser.add_argument("output", help="C# file to write")
     parser.add_argument("--config", default=SCRIPT_DIR / "config.ini", help="default: %(default)s")
+    parser.add_argument("--no-default-scanner", action="store_true",
+                        help="omit the Scanner and FindToken functions")
+    parser.add_argument("--verbose", action="store_true", help="print the pyacc call and the contents of grammar.y and grammar.pas")
     args = parser.parse_args()
 
     grammar = Grammar(args.grammar)
-    constants, tables = parse_tables(run_pyacc(grammar, args.config))
+    constants, tables = parse_tables(run_pyacc(grammar, args.config, args.verbose))
     template = Path(args.template).read_text(encoding="latin-1")
     with open(args.output, "w", encoding="latin-1", newline="\n") as output:
-        output.write(fill_template(template, grammar, constants, tables))
+        output.write(fill_template(template, grammar, constants, tables, not args.no_default_scanner))
 
 
 if __name__ == "__main__":
